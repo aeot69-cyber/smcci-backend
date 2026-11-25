@@ -1,5 +1,6 @@
 """SMCCI - Sistema Consolidación MCCI (Flask + Postgres). CRUD + Reportes con menú."""
 import os
+import re
 import time
 import random
 import secrets
@@ -3296,7 +3297,32 @@ def _ultima_dir_horario(lid):
 @permiso_req("celulas", "leer")
 def celulas_informe_lista():
     exp = request.args.get("export", "")
+    texto = (request.args.get("q") or "").strip()
+    fmes = (request.args.get("mes") or "").strip().upper()
+    frealizo = (request.args.get("realizo") or "").strip()
+
     fi, pi = filtro_igl("ci")
+    where_ci = f"WHERE 1=1{fi}"
+    params_ci = list(pi)
+
+    if texto:
+        # Búsqueda por palabra exacta (boundary \m...\M) para que "Daniel"
+        # coincida con "DANIEL" pero NO con "DANIELA", y viceversa.
+        # Soporta múltiples palabras (ej: "Daniel Orellana") o código (ej: "MCCI0057").
+        for p in texto.split():
+            esc = re.escape(p)
+            where_ci += " AND (h1.nombre_completo ~* %s OR h1.codigo ILIKE %s)"
+            params_ci.extend([rf"\m{esc}\M", f"%{p}%"])
+
+    if fmes:
+        where_ci += " AND UPPER(ci.mes) = %s"
+        params_ci.append(fmes)
+
+    if frealizo == "1":
+        where_ci += " AND ci.realizo IS TRUE"
+    elif frealizo == "0":
+        where_ci += " AND ci.realizo IS FALSE"
+
     rows = q(f"""SELECT ci.*, h1.nombre_completo AS lider_nombre, h2.nombre_completo AS pastor_nombre,
         i.nombre AS iglesia_nombre,
         COALESCE(co.nombre, NULLIF(btrim(ci.comuna), '')) AS comuna_nombre,
@@ -3309,18 +3335,39 @@ def celulas_informe_lista():
         LEFT JOIN regiones r ON r.id=ci.region_id
         LEFT JOIN lideres l1 ON l1.id=ci.lider_id LEFT JOIN hermanos h1 ON h1.id=l1.hermano_id
         LEFT JOIN lideres l2 ON l2.id=ci.pastor_id LEFT JOIN hermanos h2 ON h2.id=l2.hermano_id
-        WHERE 1=1{fi} ORDER BY ci.id DESC""", tuple(pi))
+        {where_ci} ORDER BY ci.fecha DESC NULLS LAST, ci.id DESC""", tuple(params_ci))
+
     fl, pl = filtro_igl("l")
+    where_sin = f"WHERE l.activo AND l.estado_celula != 'SIN CELULA'{fl}"
+    params_sin = list(pl)
+
+    if texto:
+        for p in texto.split():
+            esc = re.escape(p)
+            where_sin += " AND (h.nombre_completo ~* %s OR h.codigo ILIKE %s)"
+            params_sin.extend([rf"\m{esc}\M", f"%{p}%"])
+
+    if fmes:
+        sub_mes = "UPPER(ci.mes) = %s"
+        sub_params = [fmes]
+        mes_titulo = fmes.capitalize()
+    else:
+        sub_mes = "EXTRACT(MONTH FROM ci.fecha) = EXTRACT(MONTH FROM CURRENT_DATE)"
+        sub_params = []
+        hoy = hoy_chile()
+        mes_titulo = MESES_ES.get(hoy.month, "este mes").capitalize()
+
     sin_informe = q(f"""SELECT l.id, h.nombre_completo, l.red
         FROM lideres l JOIN hermanos h ON h.id=l.hermano_id
-        WHERE l.activo AND l.estado_celula != 'SIN CELULA'{fl}
+        {where_sin}
         AND l.id NOT IN (
             SELECT ci.lider_id FROM celulas_informe ci
-            WHERE EXTRACT(MONTH FROM ci.fecha) = EXTRACT(MONTH FROM CURRENT_DATE)
+            WHERE {sub_mes}
             AND EXTRACT(YEAR FROM ci.fecha) = EXTRACT(YEAR FROM CURRENT_DATE)
             AND ci.lider_id IS NOT NULL
         )
-        ORDER BY h.nombre_completo""", tuple(pl))
+        ORDER BY h.nombre_completo""", tuple(params_sin + sub_params))
+
     if exp == "excel":
         return to_excel(rows, ["lider_nombre","pastor_nombre","fecha","mes","red",
             "region_nombre","provincia_nombre","comuna_nombre",
@@ -3328,7 +3375,11 @@ def celulas_informe_lista():
     if exp == "pdf":
         return to_pdf("Informe Células MCCI", rows, ["lider_nombre","pastor_nombre","fecha","mes",
             "region_nombre","provincia_nombre","comuna_nombre","realizado","ofrenda"], "informe_celulas.pdf")
-    return render_template("celulas_informe.html", rows=rows, sin_informe=sin_informe)
+
+    meses_catalogo = get_catalogo("catalogo_meses")
+    return render_template("celulas_informe.html", rows=rows, sin_informe=sin_informe,
+                           texto=texto, fmes=fmes, frealizo=frealizo,
+                           meses_catalogo=meses_catalogo, mes_titulo=mes_titulo)
 
 @app.get("/celulas-informe/nuevo")
 @login_req
@@ -3755,7 +3806,7 @@ def informe_express():
 @app.get("/informe/editar")
 def informe_editar():
     """Abre el último informe del líder ya precargado para corregirlo.
-    La fecha queda bloqueada y al guardar se actualiza ese mismo informe."""
+    La fecha se puede cambiar y al guardar se actualiza ese mismo informe."""
     lid = session.get("informe_lider_id")
     if not lid:
         flash("Ingresa tu código de líder para editar tu informe.", "error")
@@ -3845,6 +3896,8 @@ def informe_codigo():
     session["informe_iglesia_id"] = lider["iglesia_id"] or 1
     session["informe_iglesia_nombre"] = lider["iglesia_nombre"] or "CASA MATRIZ"
     session["informe_expira"] = time.time() + INFORME_SESION_SEG   # caduca a los 30 min (deslizante)
+    session.pop("informe_editando", None)
+    session.pop("informe_borrador", None)
     registrar_intento(codigo, ip, True, "codigo_ok")
     return redirect(url_for("informe_express"))
 
@@ -3915,14 +3968,14 @@ def _borrador_desde_informe(c):
 
 def _mostrar_formulario_informe(borrador=None, editar=False):
     """Muestra el formulario con datos pre-cargados del líder. Con `borrador`
-    (un informe existente) sale corregible y con `editar` la fecha queda
-    bloqueada, para que al guardar se actualice ese mismo informe."""
+    (un informe existente) sale corregible y con `editar` se avisa que se
+    está actualizando el informe."""
     lid = session.get("informe_lider_id")
     if not lid:
         return redirect(url_for("informe_express"))
     # Si el líder está corrigiendo su último informe (flag en sesión), se mantiene
-    # el modo edición también tras un error de validación, para que la fecha siga
-    # bloqueada y al guardar se actualice ese mismo informe.
+    # el modo edición también tras un error de validación, para que al guardar
+    # se actualice ese mismo informe.
     editar = editar or bool(session.get("informe_editando"))
 
     # Datos fijos del líder (para precargar). El pastor que se muestra es el
@@ -4106,26 +4159,52 @@ def informe_guardar():
             flash("Ese timoteo no está a tu cargo. Elige uno de tu lista.", "error")
             return redirect(url_for("informe_express"))
 
-    # ¿Ya existe informe de ESTE líder + ESTE timoteo en ESTA FECHA? → corrige (UPDATE)
-    existente = q("""SELECT id FROM celulas_informe
-                     WHERE lider_id=%s
-                       AND fecha=%s
-                       AND timoteo_id IS NOT DISTINCT FROM %s
-                     ORDER BY created_at DESC LIMIT 1""",
-                  (lid, fecha_sel, timoteo_id), one=True)
+    editando_id = session.get("informe_editando")
+    es_update = False
+    informe_id = None
 
-    # Si es un informe NUEVO (timoteo distinto), respetar el máximo de 3 por semana.
-    if not existente:
-        n_sem = q("""SELECT COUNT(*) AS c FROM celulas_informe
-                     WHERE lider_id=%s
-                       AND EXTRACT(YEAR FROM fecha)::int=%s
-                       AND EXTRACT(WEEK FROM fecha)::int=%s""",
-                  (lid, anio_iso, semana_iso), one=True)["c"]
-        if (n_sem or 0) >= 3:
-            flash("Ya enviaste el máximo de 3 informes para esta semana. "
-                  "Si quieres corregir uno, repite la misma fecha y el mismo timoteo que usaste antes.",
-                  "error")
+    if editando_id:
+        inf_edit = q("SELECT id FROM celulas_informe WHERE id=%s AND lider_id=%s",
+                     (editando_id, lid), one=True)
+        if not inf_edit:
+            session.pop("informe_editando", None)
+            flash("El informe que intentas editar no existe o no te pertenece.", "error")
             return redirect(url_for("informe_express"))
+        # Si cambió la fecha o timoteo, verificar que no colisione con OTRO informe del mismo líder
+        colision = q("""SELECT id FROM celulas_informe
+                        WHERE lider_id=%s AND fecha=%s AND timoteo_id IS NOT DISTINCT FROM %s
+                          AND id != %s""",
+                     (lid, fecha_sel, timoteo_id, editando_id), one=True)
+        if colision:
+            session["informe_borrador"] = _borrador_informe(f)
+            flash(f"Ya existe otro informe para el {fecha_sel.strftime('%d-%m-%Y')} con ese timoteo. Elige otra fecha o corrige ese informe.", "error")
+            return redirect(url_for("informe_express"))
+        informe_id = editando_id
+        es_update = True
+    else:
+        # ¿Ya existe informe de ESTE líder + ESTE timoteo en ESTA FECHA? → corrige (UPDATE)
+        existente = q("""SELECT id FROM celulas_informe
+                         WHERE lider_id=%s
+                           AND fecha=%s
+                           AND timoteo_id IS NOT DISTINCT FROM %s
+                         ORDER BY created_at DESC LIMIT 1""",
+                      (lid, fecha_sel, timoteo_id), one=True)
+        if existente:
+            informe_id = existente["id"]
+            es_update = True
+        else:
+            # Si es un informe NUEVO (timoteo distinto), respetar el máximo de 3 por semana.
+            n_sem = q("""SELECT COUNT(*) AS c FROM celulas_informe
+                         WHERE lider_id=%s
+                           AND EXTRACT(YEAR FROM fecha)::int=%s
+                           AND EXTRACT(WEEK FROM fecha)::int=%s""",
+                      (lid, anio_iso, semana_iso), one=True)["c"]
+            if (n_sem or 0) >= 3:
+                flash("Ya enviaste el máximo de 3 informes para esta semana. "
+                      "Si quieres corregir uno, repite la misma fecha y el mismo timoteo que usaste antes.",
+                      "error")
+                return redirect(url_for("informe_express"))
+            es_update = False
 
     # Datos del líder para pastor_id, red, etc. El pastor es el REAL (sube la
     # cadena de líder_padre_id hasta una PASTORA / PASTOR / APOSTOL).
@@ -4170,16 +4249,15 @@ def informe_guardar():
     filas, txt_si, txt_no = _leer_asistencia(f, lid)
 
     try:
-        if existente:
-            informe_id = existente["id"]
+        if es_update:
             q("""UPDATE celulas_informe SET
-                     pastor_id=%s, mes=%s, red=%s, direccion=%s, comuna=%s,
+                     fecha=%s, mes=%s, pastor_id=%s, red=%s, direccion=%s, comuna=%s,
                      region_id=%s, provincia_id=%s, comuna_id=%s, horario=%s,
                      realizo=%s, justificacion=%s, discipulos_asistieron=%s,
                      discipulos_no_asistieron=%s, ofrenda=%s, tipo_ofrenda=%s, modalidad=%s,
                      timoteo_id=%s
                  WHERE id=%s""",
-                (ldata["pastor_id"], mes_sel, ldata["red"], dir_cel,
+                (fecha_sel, mes_sel, ldata["pastor_id"], ldata["red"], dir_cel,
                  cd["nombre"], cd["region_id"], cd["provincia_id"], cd["id"],
                  hor_cel, realizo, justificacion,
                  txt_si, txt_no,
