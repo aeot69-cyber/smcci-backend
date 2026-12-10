@@ -4319,6 +4319,11 @@ def reportes():
     exp = request.args.get("export", "")
     ver = request.args.get("ver", "todos")
     lider_sel = request.args.get("lider", type=int)
+    # Alcance del reporte "Discípulos de un líder": vigentes (a cargo hoy)
+    # o todos (incluye asignaciones cerradas/históricas).
+    est_disc = (request.args.get("est_disc") or "vigentes").strip()
+    if est_disc not in ("vigentes", "todos"):
+        est_disc = "vigentes"
     r = {}
     # Filtros por iglesia en sesion (SUPERADMIN en TODAS -> vacios)
     fl, pl = filtro_igl("l")
@@ -4467,6 +4472,44 @@ def reportes():
                 LEFT JOIN hermanos ht ON ht.id=ci.timoteo_id
                 WHERE ci.lider_id=%s
                 ORDER BY ci.fecha DESC NULLS LAST, ci.created_at DESC""", (lider_sel,))
+    # Discípulos a cargo de UN líder (drill-down): lista nominal desde la tabla
+    # discipulado, con datos del hermano, estado de la asignación y su ruta
+    # espiritual (encuentros aprobados). Solo lectura, filtrado por iglesia.
+    r["discipulos_info"] = None
+    r["discipulos_lider"] = []
+    if ver == "discipulos_lider" and lider_sel:
+        r["discipulos_info"] = q(f"""{_SQL_PASTOR_DE}
+            SELECT l.id, h.nombre_completo, l.red, l.tipo_12,
+                   COALESCE(hp.nombre_completo,'SIN PASTOR') AS pastor
+            FROM lideres l JOIN hermanos h ON h.id=l.hermano_id
+            LEFT JOIN pastor_de pd ON pd.lider_id = l.id
+            LEFT JOIN lideres lp ON lp.id = pd.pastor_id
+            LEFT JOIN hermanos hp ON hp.id = lp.hermano_id
+            WHERE l.id=%s{fl}""", tuple([lider_sel]) + tuple(pl), one=True)
+        if r["discipulos_info"]:
+            fe = "" if est_disc == "todos" else " AND d.fecha_fin IS NULL"
+            r["discipulos_lider"] = q(f"""SELECT d.id AS discipulado_id,
+                    h.codigo, h.nombre_completo AS discipulo, h.sexo, h.telefono,
+                    co.nombre AS comuna_nombre,
+                    CASE WHEN d.fecha_fin IS NULL THEN 'VIGENTE' ELSE 'CERRADO' END AS estado_asig,
+                    d.fecha_asignacion, d.fecha_fin,
+                    p.nombre AS periodicidad,
+                    CASE WHEN COALESCE(rv.encuentro_tremendo,0)>0 THEN 'SI' ELSE '' END AS encuentro_tremendo,
+                    CASE WHEN COALESCE(rv.fruto_fiel,0)>0 THEN 'SI' ELSE '' END AS fruto_fiel,
+                    CASE WHEN COALESCE(rv.reencuentro,0)>0 THEN 'SI' ELSE '' END AS reencuentro,
+                    CASE WHEN COALESCE(rv.escuela_crecimiento,0)>0 THEN 'SI' ELSE '' END AS escuela_crecimiento,
+                    CASE WHEN COALESCE(rv.escuela_lideres,0)>0 THEN 'SI' ELSE '' END AS escuela_lideres,
+                    CASE WHEN EXISTS (SELECT 1 FROM lideres l2
+                                      WHERE l2.hermano_id=h.id AND l2.activo)
+                         THEN 'SI' ELSE 'NO' END AS es_lider
+                FROM discipulado d
+                JOIN hermanos h ON h.id=d.hermano_id
+                LEFT JOIN comunas co ON co.id=h.comuna_id
+                LEFT JOIN periodicidad_celula p ON p.id=d.periodicidad_id
+                LEFT JOIN v_ruta_espiritual rv ON rv.hermano_id=h.id
+                WHERE d.lider_id=%s{fh}{fe}
+                ORDER BY d.fecha_fin NULLS FIRST, h.nombre_completo""",
+                tuple([lider_sel]) + tuple(ph))
     catalog = {"por_red": ("Reporte por red", ["red", "estado_celula", "c"]), "por_comuna": ("Reporte por comuna", ["region", "comuna", "c"]),
         "sin_celula": ("Sin celula", ["nombre_completo", "red"]), "pendientes": ("Pendientes", ["nombre_completo", "etapa", "fecha"]),
         "ruta_incompleta": ("Ruta incompleta", ["nombre_completo"]), "periodicidad": ("Periodicidad", ["nombre", "c"]),
@@ -4477,7 +4520,8 @@ def reportes():
         "celulas_resumen": ("Informe Célula · Por Líder", ["lider", "red", "pastor", "total_informes", "realizadas", "no_realizadas", "total_ofrenda", "ultima_fecha"]),
         "celulas_por_pastor": ("Informe Célula · Por Pastor", ["pastor", "red_pastor", "total_lideres", "total_informes", "realizadas", "no_realizadas", "total_ofrenda"]),
         "celulas_por_red": ("Informe Célula · Por Red", ["red", "total_lideres", "total_informes", "realizadas", "no_realizadas", "total_ofrenda"]),
-        "lider_detalle": ("Informe Célula · Detalle de un líder", ["fecha", "mes", "timoteo", "realizo", "discipulos_asistieron", "discipulos_no_asistieron", "justificacion", "ofrenda", "tipo_ofrenda", "modalidad"])}
+        "lider_detalle": ("Informe Célula · Detalle de un líder", ["fecha", "mes", "timoteo", "realizo", "discipulos_asistieron", "discipulos_no_asistieron", "justificacion", "ofrenda", "tipo_ofrenda", "modalidad"]),
+        "discipulos_lider": ("Discípulos de un líder", ["codigo", "discipulo", "sexo", "telefono", "comuna_nombre", "estado_asig", "fecha_asignacion", "fecha_fin", "periodicidad", "encuentro_tremendo", "fruto_fiel", "reencuentro", "escuela_crecimiento", "escuela_lideres", "es_lider"])}
     if exp in ("excel", "pdf"):
         if ver == "todos":
             all_rows = []
@@ -4499,7 +4543,7 @@ def reportes():
                 rows = [{h: "" for h in heads}]
             if exp == "excel": return to_excel(rows, heads, f"reporte_{ver}.xlsx")
             return to_pdf(title, rows, heads, f"reporte_{ver}.pdf")
-    return render_template("reportes.html", r=r, ver=ver, lider_sel=lider_sel)
+    return render_template("reportes.html", r=r, ver=ver, lider_sel=lider_sel, est_disc=est_disc)
 
 # ---------- GRÁFICOS (opción de menú: solo gráficos) ----------
 @app.get("/graficos")
