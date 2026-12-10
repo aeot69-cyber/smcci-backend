@@ -4324,7 +4324,12 @@ def reportes():
     est_disc = (request.args.get("est_disc") or "vigentes").strip()
     if est_disc not in ("vigentes", "todos"):
         est_disc = "vigentes"
+    # Mes del reporte "Informe Célula · Detalle de un líder" (por defecto, el mes actual)
+    mes_sel = (request.args.get("mes") or "").strip().upper()
+    if mes_sel not in MESES_ES.values():
+        mes_sel = MESES_ES[hoy_chile().month]
     r = {}
+    r["_meses"] = [MESES_ES[i] for i in range(1, 13)]
     # Filtros por iglesia en sesion (SUPERADMIN en TODAS -> vacios)
     fl, pl = filtro_igl("l")
     fh, ph = filtro_igl("h")
@@ -4470,13 +4475,14 @@ def reportes():
                 ht.nombre_completo AS timoteo
                 FROM celulas_informe ci
                 LEFT JOIN hermanos ht ON ht.id=ci.timoteo_id
-                WHERE ci.lider_id=%s
-                ORDER BY ci.fecha DESC NULLS LAST, ci.created_at DESC""", (lider_sel,))
+                WHERE ci.lider_id=%s AND UPPER(ci.mes)=%s
+                ORDER BY ci.fecha DESC NULLS LAST, ci.created_at DESC""", (lider_sel, mes_sel))
     # Discípulos a cargo de UN líder (drill-down): lista nominal desde la tabla
     # discipulado, con datos del hermano, estado de la asignación y su ruta
     # espiritual (encuentros aprobados). Solo lectura, filtrado por iglesia.
     r["discipulos_info"] = None
     r["discipulos_lider"] = []
+    r["sub_lideres"] = []
     if ver == "discipulos_lider" and lider_sel:
         r["discipulos_info"] = q(f"""{_SQL_PASTOR_DE}
             SELECT l.id, h.nombre_completo, l.red, l.tipo_12,
@@ -4510,6 +4516,16 @@ def reportes():
                 WHERE d.lider_id=%s{fh}{fe}
                 ORDER BY d.fecha_fin NULLS FIRST, h.nombre_completo""",
                 tuple([lider_sel]) + tuple(ph))
+            # Líderes que dependen directamente de este líder (jerarquía
+            # lideres.lider_padre_id). Se muestran aparte porque son líderes,
+            # no discípulos, pero están "a cargo" del líder elegido.
+            r["sub_lideres"] = q(f"""SELECT l.id, h.codigo, h.nombre_completo AS lider,
+                    l.red, l.estado_celula, l.tipo_12, l.rol_lider,
+                    (SELECT COUNT(*) FROM discipulado d2
+                      WHERE d2.lider_id=l.id AND d2.fecha_fin IS NULL) AS discipulos_activos
+                FROM lideres l JOIN hermanos h ON h.id=l.hermano_id
+                WHERE l.lider_padre_id=%s AND l.activo{fh}
+                ORDER BY h.nombre_completo""", tuple([lider_sel]) + tuple(ph))
     catalog = {"por_red": ("Reporte por red", ["red", "estado_celula", "c"]), "por_comuna": ("Reporte por comuna", ["region", "comuna", "c"]),
         "sin_celula": ("Sin celula", ["nombre_completo", "red"]), "pendientes": ("Pendientes", ["nombre_completo", "etapa", "fecha"]),
         "ruta_incompleta": ("Ruta incompleta", ["nombre_completo"]), "periodicidad": ("Periodicidad", ["nombre", "c"]),
@@ -4523,6 +4539,15 @@ def reportes():
         "lider_detalle": ("Informe Célula · Detalle de un líder", ["fecha", "mes", "timoteo", "realizo", "discipulos_asistieron", "discipulos_no_asistieron", "justificacion", "ofrenda", "tipo_ofrenda", "modalidad"]),
         "discipulos_lider": ("Discípulos de un líder", ["codigo", "discipulo", "sexo", "telefono", "comuna_nombre", "estado_asig", "fecha_asignacion", "fecha_fin", "periodicidad", "encuentro_tremendo", "fruto_fiel", "reencuentro", "escuela_crecimiento", "escuela_lideres", "es_lider"])}
     if exp in ("excel", "pdf"):
+        # Exportación independiente de la sección "Líderes a cargo" (sub=1)
+        if ver == "discipulos_lider" and request.args.get("sub") == "1":
+            heads = ["codigo", "lider", "red", "estado_celula", "tipo_12",
+                     "rol_lider", "discipulos_activos"]
+            rows = r.get("sub_lideres") or [{h: "" for h in heads}]
+            if exp == "excel":
+                return to_excel(rows, heads, "reporte_lideres_a_cargo.xlsx")
+            return to_pdf("Líderes a cargo de un líder", rows, heads,
+                          "reporte_lideres_a_cargo.pdf")
         if ver == "todos":
             all_rows = []
             all_heads = ["seccion", "campo1", "campo2", "campo3"]
@@ -4543,7 +4568,7 @@ def reportes():
                 rows = [{h: "" for h in heads}]
             if exp == "excel": return to_excel(rows, heads, f"reporte_{ver}.xlsx")
             return to_pdf(title, rows, heads, f"reporte_{ver}.pdf")
-    return render_template("reportes.html", r=r, ver=ver, lider_sel=lider_sel, est_disc=est_disc)
+    return render_template("reportes.html", r=r, ver=ver, lider_sel=lider_sel, est_disc=est_disc, mes_sel=mes_sel)
 
 # ---------- GRÁFICOS (opción de menú: solo gráficos) ----------
 @app.get("/graficos")
