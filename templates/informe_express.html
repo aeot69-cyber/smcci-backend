@@ -182,8 +182,9 @@
         </div>
         <div class="col-md-6">
           <label class="form-label">Ofrenda</label>
-          <input class="form-control" type="number" step="0.01" name="ofrenda"
-                 value="{{ borrador.ofrenda if borrador else '' }}" min="0" placeholder="0.00">
+          <input class="form-control" type="text" inputmode="numeric" name="ofrenda"
+                 value="{% if borrador and borrador.ofrenda %}{{ borrador.ofrenda|clp }}{% endif %}"
+                 placeholder="$ 0" autocomplete="off" data-monto>
         </div>
         <div class="col-md-6">
           <label class="form-label">Tipo de ofrenda</label>

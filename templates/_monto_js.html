@@ -1,0 +1,27 @@
+<script>
+// Campos de monto (ofrenda): al escribir se dejan solo dígitos y se muestran
+// con puntos de miles chilenos ($ 20.000). El servidor interpreta el valor.
+document.addEventListener('DOMContentLoaded', function () {
+  function fmtMonto(v) {
+    var d = String(v || '').replace(/\D/g, '');
+    return d ? '$ ' + d.replace(/\B(?=(?:\d{3})+(?!\d))/g, '.') : '';
+  }
+  document.querySelectorAll('input[data-monto]').forEach(function (el) {
+    el.addEventListener('input', function () {
+      var antes = el.value.slice(0, el.selectionStart || 0).replace(/\D/g, '').length;
+      el.value = fmtMonto(el.value);
+      var pos = el.value.length;
+      if (antes === 0) {
+        pos = 0;
+      } else {
+        var n = 0;
+        for (var i = 0; i < el.value.length; i++) {
+          if (/\d/.test(el.value[i])) n++;
+          if (n >= antes) { pos = i + 1; break; }
+        }
+      }
+      try { el.setSelectionRange(pos, pos); } catch (e) {}
+    });
+  });
+});
+</script>

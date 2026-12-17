@@ -3,6 +3,7 @@ Sincronizar Google Sheets → PostgreSQL (Informe de Célula)
 Ejecutar con: py sync_sheets.py
 """
 import os
+import re
 import sys
 import json
 from datetime import datetime
@@ -102,11 +103,20 @@ def parse_fecha(fecha_str):
     return None
 
 def parse_decimal(valor):
-    """Convierte string a decimal."""
+    """Convierte string a decimal. Acepta formato chileno ($ 20.000, 20.000,50)
+    y también el heredado con punto decimal (20000.50)."""
     if not valor:
         return 0
     try:
-        return float(str(valor).replace(",", "").replace("$", "").strip())
+        s = str(valor).strip().replace("$", "").replace(" ", "").replace("\u00a0", "")
+        if "," in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "." in s:
+            if not (s.count(".") == 1 and re.search(r"\.\d{1,2}$", s)):
+                if not re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+", s):
+                    return 0
+                s = s.replace(".", "")
+        return float(s)
     except:
         return 0
 

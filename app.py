@@ -13,6 +13,7 @@ from werkzeug.security import check_password_hash
 from io import BytesIO
 from openpyxl import Workbook
 from fpdf import FPDF
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -717,10 +718,90 @@ def log_error_informe(origen, lid, e, extra=""):
     except Exception as ex:
         print(f"log_error_informe failed: {ex}")
 
+def _monto_decimal(valor):
+    """Convierte lo escrito en un campo de monto a Decimal.
+
+    Acepta pesos chilenos escritos como '$ 20.000', '20.000', '20000' o
+    '20.000,50', y también valores heredados con punto decimal ('20000.50').
+    Devuelve None si no es un número válido (o es NaN/Infinito). El rango
+    permitido (no negativo) lo valida cada formulario.
+    """
+    if valor is None:
+        return Decimal("0")
+    if isinstance(valor, Decimal):
+        return valor if valor.is_finite() else None
+    if isinstance(valor, bool):
+        return None
+    if isinstance(valor, (int, float)):
+        try:
+            d = Decimal(str(valor))
+        except InvalidOperation:
+            return None
+        return d if d.is_finite() else None
+    s = str(valor).strip()
+    if not s:
+        return Decimal("0")
+    s = s.replace("$", "").replace(" ", "").replace("\u00a0", "")
+    if "," in s:
+        # Formato chileno con decimales: 20.000,50
+        s = s.replace(".", "").replace(",", ".")
+    elif "." in s:
+        # Un único punto seguido de 1 o 2 dígitos se conserva como decimal
+        # heredado (20000.50). Si no, los puntos deben agrupar de a miles
+        # (20.000); cualquier otra cosa (12.34.56) se rechaza.
+        if s.count(".") == 1 and re.search(r"\.\d{1,2}$", s):
+            pass
+        elif re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+", s):
+            s = s.replace(".", "")
+        else:
+            return None
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return None
+    return d if d.is_finite() else None
+
+
+def fmt_clp(valor, simbolo=True):
+    """Formatea un monto en pesos chilenos con separador de miles y sin
+    centavos: 20000 -> '$ 20.000' (redondeo al peso más cercano)."""
+    d = _monto_decimal(valor)
+    if d is None:
+        return "$ —" if simbolo else "—"
+    entero = int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    txt = f"{entero:,}".replace(",", ".")
+    return f"$ {txt}" if simbolo else txt
+
+
+app.jinja_env.filters["clp"] = fmt_clp
+
+
+def _col_monto(h):
+    """True solo para columnas de monto de ofrenda (no 'tipo_ofrenda')."""
+    return str(h).lower() in ("ofrenda", "total_ofrenda")
+
+
 def to_excel(rows, headers, filename):
     wb = Workbook(); ws = wb.active; ws.title = "Reporte"
     ws.append(headers)
-    for r in rows: ws.append([("" if r.get(h) is None else str(r.get(h))) for h in headers])
+    cols_monto = [i for i, h in enumerate(headers, start=1) if _col_monto(h)]
+    for r in rows:
+        fila = []
+        for h in headers:
+            v = r.get(h)
+            if _col_monto(h) and v not in (None, ""):
+                d = _monto_decimal(v)
+                fila.append((int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                             if d is not None else ""))
+            else:
+                fila.append("" if v is None else str(v))
+        ws.append(fila)
+    # Ofrenda como número sumable, mostrado con miles: $ 20.000
+    for ci in cols_monto:
+        for row in ws.iter_rows(min_row=2, min_col=ci, max_col=ci):
+            for cell in row:
+                if isinstance(cell.value, (int, float)):
+                    cell.number_format = '"$" #,##0'
     buf = BytesIO(); wb.save(buf); buf.seek(0)
     return send_file(buf, as_attachment=True, download_name=filename,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -732,7 +813,13 @@ def to_pdf(title, rows, headers, filename):
     for h in headers: pdf.cell(w, 8, str(h)[:20], border=1)
     pdf.ln()
     for r in rows:
-        for h in headers: pdf.cell(w, 7, str(r.get(h) or "")[:22], border=1)
+        for h in headers:
+            if _col_monto(h):
+                # Evita caracteres fuera de Latin-1 (p.ej. '—') en el PDF.
+                txt = fmt_clp(r.get(h)) if _monto_decimal(r.get(h)) is not None else ""
+            else:
+                txt = str(r.get(h) or "")
+            pdf.cell(w, 7, txt[:22], border=1)
         pdf.ln()
     buf = BytesIO(pdf.output())
     return send_file(buf, as_attachment=True, download_name=filename, mimetype="application/pdf")
@@ -3408,6 +3495,7 @@ def celulas_informe_crear():
     err, lid, fecha_sel, timoteo_id = _leer_informe_interno(f)
     if err:
         flash(err, "error"); return redirect(url_for("celulas_informe_nuevo"))
+    ofrenda_val = _monto_decimal(f.get("ofrenda"))
     cd = comuna_de_id(f.get("comuna_id"))
     if not cd:
         flash("Selecciona la región, provincia y comuna donde se reúne la célula.", "error")
@@ -3440,7 +3528,7 @@ def celulas_informe_crear():
                  hor_cel,
                  f.get("realizo") == "1", (f.get("justificacion") or "").strip(),
                  txt_si, txt_no,
-                 f.get("ofrenda") or "0", f.get("tipo_ofrenda"), f.get("modalidad"),
+                 ofrenda_val, f.get("tipo_ofrenda"), f.get("modalidad"),
                  timoteo_id, cigl))
             informe_id = cur.fetchone()["id"]
             c.commit()
@@ -3506,6 +3594,7 @@ def celulas_informe_update(cid):
     err, lid, fecha_sel, timoteo_id = _leer_informe_interno(f)
     if err:
         flash(err, "error"); return redirect(url_for("celulas_informe_editar", cid=cid))
+    ofrenda_val = _monto_decimal(f.get("ofrenda"))
     cd = comuna_de_id(f.get("comuna_id"))
     if not cd:
         flash("Selecciona la región, provincia y comuna donde se reúne la célula.", "error")
@@ -3536,7 +3625,7 @@ def celulas_informe_update(cid):
           (lid, pastor_id, fecha_sel, MESES_ES[fecha_sel.month], red, dir_cel,
            cd["nombre"], cd["region_id"], cd["provincia_id"], cd["id"],
            hor_cel, f.get("realizo") == "1", (f.get("justificacion") or "").strip(),
-           txt_si, txt_no, f.get("ofrenda") or "0",
+           txt_si, txt_no, ofrenda_val,
            f.get("tipo_ofrenda"), f.get("modalidad"), timoteo_id, cid), commit=True)
         _guardar_asistencia(cid, filas)
         log_audit("EDITAR","celulas", f"id={cid}")
@@ -3765,6 +3854,9 @@ def _leer_informe_interno(f):
     timoteo_id = int(tid) if tid.isdigit() else None
     if timoteo_id is not None and timoteo_id not in [t["id"] for t in q(_SQL_TIMOTEOS, (lid, lid))]:
         return ("Ese timoteo no está a cargo del líder elegido.", lid, None, None)
+    of_val = _monto_decimal(f.get("ofrenda"))
+    if of_val is None or of_val < 0:
+        return ("La ofrenda debe ser un monto válido (ej: 20.000).", lid, None, None)
     return (None, lid, fecha_sel, timoteo_id)
 
 def _limpiar_sesion_informe():
@@ -4106,6 +4198,11 @@ def informe_guardar():
 
     ip = ip_cliente()
     f = request.form
+    ofrenda_val = _monto_decimal(f.get("ofrenda"))
+    if ofrenda_val is None or ofrenda_val < 0:
+        session["informe_borrador"] = _borrador_informe(f)
+        flash("La ofrenda debe ser un monto válido (ej: 20.000).", "error")
+        return redirect(url_for("informe_express"))
 
     # Seguridad: honeypot + captcha + Turnstile + tiempo mínimo
     err, tipo = chequear_form_seguro("captcha_informe2")
@@ -4261,7 +4358,7 @@ def informe_guardar():
                  cd["nombre"], cd["region_id"], cd["provincia_id"], cd["id"],
                  hor_cel, realizo, justificacion,
                  txt_si, txt_no,
-                 f.get("ofrenda") or "0", f.get("tipo_ofrenda"), f.get("modalidad"),
+                 ofrenda_val, f.get("tipo_ofrenda"), f.get("modalidad"),
                  timoteo_id, informe_id), commit=True)
         else:
             c = db()
@@ -4277,7 +4374,7 @@ def informe_guardar():
                      ldata["red"], dir_cel, cd["nombre"],
                      cd["region_id"], cd["provincia_id"], cd["id"], hor_cel,
                      realizo, justificacion, txt_si, txt_no,
-                     f.get("ofrenda") or "0", f.get("tipo_ofrenda"), f.get("modalidad"),
+                     ofrenda_val, f.get("tipo_ofrenda"), f.get("modalidad"),
                      timoteo_id, ldata["iglesia_id"] or 1))
                 informe_id = cur.fetchone()["id"]
                 c.commit()
